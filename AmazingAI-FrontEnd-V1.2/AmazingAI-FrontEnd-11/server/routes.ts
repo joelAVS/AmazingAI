@@ -4,40 +4,57 @@ import { storage } from "./storage";
 import { insertMessageSchema } from "@shared/schema";
 import { z } from "zod";
 
-const aiResponses = [
-  "Essa é uma excelente pergunta! Deixe-me pensar sobre isso...",
-  "Interessante! Vou analisar isso de uma perspectiva diferente.",
-  "Baseado no que você me disse, eu sugeriria considerar os seguintes pontos...",
-  "Ótima observação! Isso me faz lembrar de alguns conceitos importantes.",
-  "Vou te dar uma resposta detalhada sobre isso. Primeiro, é importante entender que...",
-  "Posso ajudar com isso! Aqui está o que eu penso:",
-  "Essa é uma questão fascinante! Vamos explorar juntos.",
-  "Entendo sua dúvida. Deixe-me explicar de forma clara e objetiva.",
-  "Perfeito! Tenho algumas ideias interessantes sobre isso.",
-  "Claro! Vou te mostrar uma abordagem prática para resolver isso.",
-];
+const OLLAMA_URL =  "http://localhost:11434";
+const OLLAMA_MODEL = "gemma3:12b";
 
-const generateAIResponse = (userMessage: string): string => {
-  const baseResponse = aiResponses[Math.floor(Math.random() * aiResponses.length)];
-  
-  const keywords = {
-    'como': 'Para fazer isso, você pode seguir estes passos...',
-    'por que': 'A razão principal é que...',
-    'quando': 'O momento ideal seria...',
-    'onde': 'O melhor lugar para isso é...',
-    'o que': 'Basicamente, trata-se de...',
-    'quem': 'Geralmente, as pessoas envolvidas são...',
-  };
+interface OllamaMessage {
+  role: "user" | "assistant" | "system";
+  content: string;
+}
 
-  const lowerMessage = userMessage.toLowerCase();
-  for (const [key, value] of Object.entries(keywords)) {
-    if (lowerMessage.includes(key)) {
-      return `${baseResponse}\n\n${value} Além disso, é importante considerar o contexto específico da sua situação.`;
+async function generateOllamaResponse(messages: OllamaMessage[]): Promise<string> {
+  try {
+    console.log(`Conectando ao Ollama: ${OLLAMA_URL}/api/generate`);
+    console.log(`Modelo: ${OLLAMA_MODEL}`);
+
+    // Monta o prompt com o histórico de mensagens
+    const prompt = messages.map(msg => {
+      const prefix = msg.role === "user" ? "User" : "Assistant";
+      return `${prefix}: ${msg.content}`;
+    }).join("\n\n");
+
+    const requestBody = {
+      model: OLLAMA_MODEL,
+      prompt: prompt + "\n\nAssistant:",
+      stream: false,
+    };
+
+    console.log("Request body:", JSON.stringify(requestBody, null, 2));
+
+    const response = await fetch(`${OLLAMA_URL}/api/generate`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(requestBody),
+    });
+
+    console.log("Response status:", response.status);
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.error("Ollama error response:", errorText);
+      throw new Error(`Ollama API error: ${response.status} ${response.statusText} - ${errorText}`);
     }
-  }
 
-  return `${baseResponse}\n\nÉ um prazer conversar com você! Estou aqui para ajudar no que precisar. Se tiver mais perguntas, fique à vontade para perguntar!`;
-};
+    const data = await response.json();
+    console.log("Ollama response:", data);
+    return data.response || "Desculpe, não consegui gerar uma resposta.";
+  } catch (error) {
+    console.error("Erro completo ao conectar com Ollama:", error);
+    throw new Error("Não foi possível conectar com o Ollama. Verifique se está rodando.");
+  }
+}
 
 export async function registerRoutes(app: Express): Promise<Server> {
   app.get("/api/messages", async (_req, res) => {
@@ -57,14 +74,27 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const { content } = chatSchema.parse(req.body);
 
+      // Salva mensagem do usuário
       const userMessage = await storage.addMessage({
         role: "user",
         content,
       });
 
-      await new Promise((resolve) => setTimeout(resolve, 800 + Math.random() * 1200));
+      // Busca histórico de mensagens para contexto
+      const allMessages = await storage.getMessages();
 
-      const aiResponseContent = generateAIResponse(content);
+      // Converte para formato Ollama (pega últimas 10 mensagens para não sobrecarregar)
+      const ollamaMessages: OllamaMessage[] = allMessages
+        .slice(-10)
+        .map(msg => ({
+          role: msg.role as "user" | "assistant",
+          content: msg.content,
+        }));
+
+      // Gera resposta usando Ollama
+      const aiResponseContent = await generateOllamaResponse(ollamaMessages);
+
+      // Salva resposta da IA
       const aiMessage = await storage.addMessage({
         role: "assistant",
         content: aiResponseContent,
@@ -78,7 +108,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (error instanceof z.ZodError) {
         res.status(400).json({ error: "Conteúdo inválido" });
       } else {
-        res.status(500).json({ error: "Erro ao processar mensagem" });
+        console.error("Erro no chat:", error);
+        res.status(500).json({
+          error: error instanceof Error ? error.message : "Erro ao processar mensagem"
+        });
       }
     }
   });
